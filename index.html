@@ -145,6 +145,15 @@
       color: #426338;
     }
 
+    .format-note, .png-note {
+      margin: 9px 0 0;
+      color: var(--muted);
+      font-size: 11px;
+      line-height: 1.5;
+    }
+
+    .format-note:empty { display: none; }
+
     .converter {
       display: grid;
       grid-template-columns: minmax(0, 1fr) minmax(320px, 0.92fr);
@@ -539,8 +548,8 @@
         <span class="format-tag active">JPG</span>
         <span class="format-tag active">PNG</span>
         <span class="format-tag active">WEBP</span>
-        <span class="format-tag">HEIC · coming next</span>
-        <span class="format-tag">SVG · coming next</span>
+        <span class="format-tag active">SVG</span>
+        <span class="format-tag active">HEIC input</span>
       </div>
     </section>
 
@@ -552,10 +561,10 @@
         </div>
 
         <label class="drop-zone" id="drop-zone" for="file-input">
-          <input class="file-input" id="file-input" type="file" accept="image/jpeg,image/png,image/webp,.jpg,.jpeg,.png,.webp">
+          <input class="file-input" id="file-input" type="file" accept="image/jpeg,image/png,image/webp,image/svg+xml,image/heic,image/heif,.jpg,.jpeg,.png,.webp,.svg,.heic,.heif,.heics,.heifs">
           <span class="upload-icon" aria-hidden="true">↥</span>
           <span class="drop-title">Drop your image here</span>
-          <span class="drop-copy">or <strong>browse files</strong> · JPG, PNG, WebP</span>
+          <span class="drop-copy">or <strong>browse files</strong> · JPG, PNG, WebP, SVG, HEIC</span>
           <span class="file-summary" id="file-summary">
             <span class="file-thumb"><img id="file-thumb" alt=""></span>
             <span class="file-meta">
@@ -572,8 +581,10 @@
               <option value="image/jpeg">JPG — smaller files, no transparency</option>
               <option value="image/png">PNG — lossless, supports transparency</option>
               <option value="image/webp">WebP — modern and compact</option>
+              <option value="image/svg+xml">SVG — scalable wrapper, raster remains raster</option>
             </select>
           </div>
+          <p class="format-note" id="format-note" aria-live="polite"></p>
         </div>
 
         <div class="compression">
@@ -595,14 +606,14 @@
               </div>
               <input id="quality" type="range" min="10" max="100" value="80">
             </div>
-            <p class="png-note" id="png-note">PNG is lossless; re-encoding may not reduce its file size.</p>
+            <p class="png-note" id="compression-note"></p>
           </div>
         </div>
 
         <button class="convert-button" id="convert-button" type="button" disabled>
           Convert image <span aria-hidden="true">→</span>
         </button>
-        <p class="status" id="status" role="status" aria-live="polite">Choose a JPG, PNG, or WebP image to get started.</p>
+        <p class="status" id="status" role="status" aria-live="polite">Choose a JPG, PNG, WebP, SVG, or HEIC image to get started.</p>
       </div>
 
       <div class="preview-panel">
@@ -632,12 +643,26 @@
 
   <script>
     (() => {
-      const formats = {
-        jpg: { mime: "image/jpeg", extension: "jpg", label: "JPG" },
-        jpeg: { mime: "image/jpeg", extension: "jpg", label: "JPG" },
-        png: { mime: "image/png", extension: "png", label: "PNG" },
-        webp: { mime: "image/webp", extension: "webp", label: "WebP" }
-      };
+      const inputFormats = [
+        { extensions: ["jpg", "jpeg"], mimes: ["image/jpeg"], mime: "image/jpeg", label: "JPG" },
+        { extensions: ["png"], mimes: ["image/png"], mime: "image/png", label: "PNG" },
+        { extensions: ["webp"], mimes: ["image/webp"], mime: "image/webp", label: "WebP" },
+        { extensions: ["svg"], mimes: ["image/svg+xml"], mime: "image/svg+xml", label: "SVG", svg: true },
+        {
+          extensions: ["heic", "heif", "heics", "heifs"],
+          mimes: ["image/heic", "image/heif", "image/heic-sequence", "image/heif-sequence"],
+          mime: "image/heic",
+          label: "HEIC/HEIF",
+          heic: true
+        }
+      ];
+      const outputFormats = [
+        { mime: "image/jpeg", extension: "jpg", label: "JPG" },
+        { mime: "image/png", extension: "png", label: "PNG" },
+        { mime: "image/webp", extension: "webp", label: "WebP" },
+        { mime: "image/svg+xml", extension: "svg", label: "SVG" }
+      ];
+      const heicDecoderUrl = "https://cdn.jsdelivr.net/npm/heic2any@0.0.4/dist/heic2any.min.js";
       const fileInput = document.querySelector("#file-input");
       const dropZone = document.querySelector("#drop-zone");
       const fileSummary = document.querySelector("#file-summary");
@@ -650,7 +675,8 @@
       const qualityValue = document.querySelector("#quality-value");
       const qualityControls = document.querySelector("#quality-controls");
       const qualityControl = document.querySelector("#quality-control");
-      const pngNote = document.querySelector("#png-note");
+      const compressionNote = document.querySelector("#compression-note");
+      const formatNote = document.querySelector("#format-note");
       const convertButton = document.querySelector("#convert-button");
       const status = document.querySelector("#status");
       const previewImage = document.querySelector("#preview-image");
@@ -661,9 +687,12 @@
       const downloadButton = document.querySelector("#download-button");
 
       let selectedFile = null;
+      let selectedImageBlob = null;
+      let selectedFormat = null;
       let sourceUrl = null;
       let resultUrl = null;
-      let convertedBlob = null;
+      let heicDecoderPromise = null;
+      let selectionId = 0;
 
       function setStatus(message, kind = "") {
         status.textContent = message;
@@ -684,20 +713,83 @@
 
       function getInputFormat(file) {
         const extension = file.name.split(".").pop().toLowerCase();
-        if (formats[extension]) return formats[extension];
-        return Object.values(formats).find((format) => format.mime === file.type) || null;
+        return inputFormats.find((format) => format.extensions.includes(extension)
+          || format.mimes.includes(file.type)) || null;
       }
 
       function clearResult() {
         if (resultUrl) URL.revokeObjectURL(resultUrl);
         resultUrl = null;
-        convertedBlob = null;
         previewImage.removeAttribute("src");
         previewImage.classList.remove("visible");
         previewPlaceholder.hidden = false;
         resultInfo.classList.remove("visible");
         downloadButton.classList.remove("visible");
         downloadButton.removeAttribute("href");
+      }
+
+      function updateFormatNotes() {
+        const output = outputFormats.find((format) => format.mime === outputFormat.value);
+        const hasQualitySetting = ["image/jpeg", "image/webp"].includes(outputFormat.value);
+        qualityControl.hidden = !hasQualitySetting;
+
+        if (output?.mime === "image/svg+xml") {
+          formatNote.textContent = selectedFormat?.svg
+            ? "SVG-to-SVG keeps the original vector file. Raster formats are embedded as PNG; they are not vectorized."
+            : "SVG export embeds the image as PNG. It keeps the appearance, but does not vectorize raster images.";
+        } else if (selectedFormat?.svg) {
+          formatNote.textContent = "SVG input is rasterized at its displayed dimensions when converted to JPG, PNG, or WebP.";
+        } else if (selectedFormat?.heic) {
+          formatNote.textContent = "HEIC/HEIF input is decoded locally. This browser-only build can export other formats, but not HEIC.";
+        } else {
+          formatNote.textContent = "";
+        }
+
+        if (output?.mime === "image/png") {
+          compressionNote.textContent = "PNG is lossless; re-encoding may not reduce its file size.";
+        } else if (output?.mime === "image/svg+xml") {
+          compressionNote.textContent = selectedFormat?.svg
+            ? "The original SVG is kept as-is, so compression does not change it."
+            : "SVG output embeds a PNG; compression may not reduce its file size.";
+        } else {
+          compressionNote.textContent = "";
+        }
+        compressionNote.classList.toggle("visible", compress.checked && !hasQualitySetting);
+      }
+
+      function loadHeicDecoder() {
+        if (typeof window.heic2any === "function") return Promise.resolve(window.heic2any);
+        if (!heicDecoderPromise) {
+          heicDecoderPromise = new Promise((resolve, reject) => {
+            const script = document.createElement("script");
+            script.src = heicDecoderUrl;
+            script.async = true;
+            script.integrity = "sha384-OTofQ0MEeiSgh62havBcemCIK0gqj809wX6UA0uPISNMRnR6NZyCdGzX3SbLrgwL";
+            script.crossOrigin = "anonymous";
+            script.onload = () => {
+              if (typeof window.heic2any === "function") {
+                resolve(window.heic2any);
+              } else {
+                heicDecoderPromise = null;
+                reject(new Error("The HEIC decoder could not be initialized."));
+              }
+            };
+            script.onerror = () => {
+              heicDecoderPromise = null;
+              reject(new Error("Could not load HEIC support. Check your connection and try again."));
+            };
+            document.head.append(script);
+          });
+        }
+        return heicDecoderPromise;
+      }
+
+      async function decodeHeic(file) {
+        const heic2any = await loadHeicDecoder();
+        const result = await heic2any({ blob: file, toType: "image/png", quality: 1 });
+        const blob = Array.isArray(result) ? result[0] : result;
+        if (!(blob instanceof Blob)) throw new Error("The HEIC image could not be decoded.");
+        return blob;
       }
 
       async function decodeImage(file) {
@@ -713,30 +805,58 @@
         }
       }
 
-      function loadFile(file) {
+      async function loadFile(file) {
         if (!file) return;
+        const currentSelection = ++selectionId;
         const format = getInputFormat(file);
         if (!format) {
           selectedFile = null;
+          selectedImageBlob = null;
+          selectedFormat = null;
           convertButton.disabled = true;
-          fileInput.value = "";
           clearResult();
-          setStatus("That file type is not supported yet. Choose a JPG, PNG, or WebP image.", "error");
+          if (sourceUrl) URL.revokeObjectURL(sourceUrl);
+          sourceUrl = null;
+          fileThumb.removeAttribute("src");
+          fileInput.value = "";
+          fileSummary.classList.remove("visible");
+          updateFormatNotes();
+          setStatus("That file type is not supported. Choose a JPG, PNG, WebP, SVG, or HEIC image.", "error");
           return;
         }
 
         selectedFile = file;
+        selectedImageBlob = null;
+        selectedFormat = format;
         clearResult();
         if (sourceUrl) URL.revokeObjectURL(sourceUrl);
-        sourceUrl = URL.createObjectURL(file);
-        fileThumb.src = sourceUrl;
+        sourceUrl = null;
+        fileThumb.removeAttribute("src");
         fileName.textContent = file.name;
         fileSize.textContent = `${format.label} · ${formatBytes(file.size)}`;
         fileSummary.classList.add("visible");
-        dropZone.classList.add("has-file");
-        convertButton.disabled = false;
-        outputFormat.value = format.mime;
-        setStatus("Image ready. Choose an output format and convert.");
+        convertButton.disabled = true;
+        outputFormat.value = format.heic ? "image/jpeg" : format.mime;
+        updateFormatNotes();
+
+        try {
+          setStatus(format.heic ? "Loading HEIC support and decoding image…" : "Preparing image…");
+          const imageBlob = format.heic ? await decodeHeic(file) : file;
+          if (currentSelection !== selectionId) return;
+          selectedImageBlob = imageBlob;
+          sourceUrl = URL.createObjectURL(imageBlob);
+          fileThumb.src = sourceUrl;
+          convertButton.disabled = false;
+          setStatus("Image ready. Choose an output format and convert.");
+        } catch (error) {
+          if (currentSelection !== selectionId) return;
+          selectedFile = null;
+          selectedImageBlob = null;
+          selectedFormat = null;
+          fileSummary.classList.remove("visible");
+          updateFormatNotes();
+          setStatus(error instanceof Error ? error.message : "The image could not be opened.", "error");
+        }
       }
 
       function canvasToBlob(canvas, mime, outputQuality) {
@@ -755,41 +875,76 @@
         });
       }
 
+      async function svgWithEmbeddedPng(pngBlob, width, height) {
+        const bytes = new Uint8Array(await pngBlob.arrayBuffer());
+        let binary = "";
+        const chunkSize = 0x8000;
+        for (let offset = 0; offset < bytes.length; offset += chunkSize) {
+          binary += String.fromCharCode(...bytes.subarray(offset, offset + chunkSize));
+        }
+        const dataUri = `data:image/png;base64,${btoa(binary)}`;
+        const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}"><image href="${dataUri}" width="${width}" height="${height}" /></svg>`;
+        return new Blob([svg], { type: "image/svg+xml" });
+      }
+
       async function convert() {
-        if (!selectedFile) return;
+        if (!selectedFile || !selectedImageBlob) return;
+        const inputFile = selectedFile;
+        const imageBlob = selectedImageBlob;
+        const inputFormat = selectedFormat;
+        const targetMime = outputFormat.value;
+        const shouldCompress = compress.checked;
+        const outputQualityValue = Number(quality.value) / 100;
+        const currentSelection = selectionId;
         convertButton.disabled = true;
         clearResult();
         setStatus("Converting image…");
 
         let decoded;
         try {
-          decoded = await decodeImage(selectedFile);
-          const canvas = document.createElement("canvas");
-          canvas.width = decoded.image.naturalWidth;
-          canvas.height = decoded.image.naturalHeight;
-          const context = canvas.getContext("2d");
-          if (!context) throw new Error("Your browser could not prepare the image for conversion.");
-
-          if (outputFormat.value === "image/jpeg") {
-            context.fillStyle = "#ffffff";
-            context.fillRect(0, 0, canvas.width, canvas.height);
-          }
-          context.drawImage(decoded.image, 0, 0);
-
-          const destination = Object.values(formats).find((format) => format.mime === outputFormat.value);
+          decoded = await decodeImage(imageBlob);
+          const width = decoded.image.naturalWidth;
+          const height = decoded.image.naturalHeight;
+          if (!width || !height) throw new Error("The image has no usable dimensions.");
+          const destination = outputFormats.find((format) => format.mime === targetMime);
           if (!destination) throw new Error("Choose a supported output format.");
-          const outputQuality = compress.checked ? Number(quality.value) / 100 : 1;
-          convertedBlob = await canvasToBlob(canvas, destination.mime, outputQuality);
+          let outputBlob;
+          if (inputFormat.svg && destination.mime === "image/svg+xml") {
+            outputBlob = inputFile.type === "image/svg+xml"
+              ? inputFile
+              : new Blob([inputFile], { type: "image/svg+xml" });
+          } else {
+            const canvas = document.createElement("canvas");
+            canvas.width = width;
+            canvas.height = height;
+            const context = canvas.getContext("2d");
+            if (!context) throw new Error("Your browser could not prepare the image for conversion.");
 
-          resultUrl = URL.createObjectURL(convertedBlob);
+            if (destination.mime === "image/jpeg") {
+              context.fillStyle = "#ffffff";
+              context.fillRect(0, 0, canvas.width, canvas.height);
+            }
+            context.drawImage(decoded.image, 0, 0);
+
+            if (destination.mime === "image/svg+xml") {
+              const pngBlob = await canvasToBlob(canvas, "image/png", 1);
+              outputBlob = await svgWithEmbeddedPng(pngBlob, width, height);
+            } else {
+              const outputQuality = shouldCompress ? outputQualityValue : 1;
+              outputBlob = await canvasToBlob(canvas, destination.mime, outputQuality);
+            }
+          }
+
+          if (currentSelection !== selectionId) return;
+          resultUrl = URL.createObjectURL(outputBlob);
           previewImage.src = resultUrl;
           previewImage.classList.add("visible");
           previewPlaceholder.hidden = true;
           resultInfo.classList.add("visible");
-          resultDetail.innerHTML = `<strong>${destination.label}</strong><br>${canvas.width} × ${canvas.height} px · ${formatBytes(convertedBlob.size)}`;
+          resultDetail.innerHTML = `<strong>${destination.label}</strong><br>${width} × ${height} px · ${formatBytes(outputBlob.size)}`;
 
-          const difference = selectedFile.size - convertedBlob.size;
-          const percent = Math.round(Math.abs(difference) / selectedFile.size * 100);
+          const difference = inputFile.size - outputBlob.size;
+          const percent = Math.round(Math.abs(difference) / inputFile.size * 100);
           sizeChange.classList.toggle("increased", difference < 0);
           sizeChange.textContent = difference > 0
             ? `↓ ${percent}% smaller`
@@ -797,16 +952,18 @@
               ? `↑ ${percent}% larger`
               : "Same file size";
 
-          const baseName = selectedFile.name.replace(/\.[^.]+$/, "") || "image";
+          const baseName = inputFile.name.replace(/\.[^.]+$/, "") || "image";
           downloadButton.href = resultUrl;
           downloadButton.download = `${baseName}.${destination.extension}`;
           downloadButton.classList.add("visible");
           setStatus("Conversion complete. Your image is ready to download.", "success");
         } catch (error) {
-          setStatus(error instanceof Error ? error.message : "The image could not be converted.", "error");
+          if (currentSelection === selectionId) {
+            setStatus(error instanceof Error ? error.message : "The image could not be converted.", "error");
+          }
         } finally {
           if (decoded) URL.revokeObjectURL(decoded.url);
-          convertButton.disabled = !selectedFile;
+          if (currentSelection === selectionId) convertButton.disabled = !selectedImageBlob;
         }
       }
 
@@ -814,15 +971,13 @@
       convertButton.addEventListener("click", convert);
       compress.addEventListener("change", () => {
         qualityControls.classList.toggle("visible", compress.checked);
-        qualityControl.hidden = outputFormat.value === "image/png";
-        pngNote.classList.toggle("visible", compress.checked && outputFormat.value === "image/png");
+        updateFormatNotes();
       });
       quality.addEventListener("input", () => {
         qualityValue.textContent = `${quality.value}%`;
       });
       outputFormat.addEventListener("change", () => {
-        qualityControl.hidden = outputFormat.value === "image/png";
-        pngNote.classList.toggle("visible", compress.checked && outputFormat.value === "image/png");
+        updateFormatNotes();
       });
 
       for (const eventName of ["dragenter", "dragover"]) {
